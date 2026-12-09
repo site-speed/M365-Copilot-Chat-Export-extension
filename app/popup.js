@@ -6,7 +6,7 @@ function isoTimestampForFilename(date = new Date()) { return date.toISOString().
 function sanitizeFilenamePart(value) { const raw = String(value || "m365-copilot-extension-output"); const safe = raw.replace(new RegExp("[\\x00-\\x1F<>:\"/\\\\|?*]+", "g"), " ").replace(/\s+/g, " ").trim(); return (safe || "m365-copilot-extension-output").slice(0, 160).replace(/[ .]+$/g, "") || "m365-copilot-extension-output"; }
 function longestFenceRun(text, marker) { const matches = String(text || "").match(new RegExp(`${marker}{3,}`, "g")) || []; return matches.reduce((max, item) => Math.max(max, item.length), 0); }
 function renderFencedBlock(text, language = "") { const body = String(text ?? ""); const backtickLength = Math.max(3, longestFenceRun(body, "`") + 1); const fence = "`".repeat(backtickLength); return `${fence}${language}\n${body}\n${fence}`; }
-function extensionVersion() { return chrome.runtime.getManifest()?.version || "1.0.43"; }
+function extensionVersion() { return chrome.runtime.getManifest()?.version || "1.0.47"; }
 function diagnosticValue(value, maxLength = 240) { return String(value ?? "").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLength); }
 function diagnosticSummaryLines(diagnostic) {
   const summary = diagnostic?.result?.bundle?.substrateTest || diagnostic?.result?.substrateTest || null;
@@ -131,7 +131,65 @@ function renderUnsupportedOrDisconnectedInfo(info, panel) {
   appendPopupLine(panel, "If this is a brand-new chat, send a message, and wait for it to appear in chat history.", "muted");
   appendPopupLine(panel, "Or open an existing chat from history.", "muted");
 }
-function renderPageInfo(info) { const panel = document.getElementById("page-info"); if (!panel) { return; } panel.textContent = ""; setRecoveryActions(false); setExportVisible(true); if (!info?.ok) { renderUnsupportedOrDisconnectedInfo(info, panel); return; } const connecting = !info.active && Boolean(info.conversationId) && info.bridgeReady === false; const state = info.active ? "Ready" : connecting ? "Connecting" : "Open Microsoft 365 Copilot Chat"; const stateLine = appendPopupLine(panel, state, info.active ? "ok" : connecting ? "muted" : "bad"); const strong = document.createElement("strong"); strong.className = stateLine.className; strong.textContent = state; stateLine.textContent = ""; stateLine.appendChild(strong); const title = info.chatName || info.title || "not detected"; appendPopupLine(panel, `Chat: ${title}`, "muted"); appendPopupLine(panel, `ConversationId: ${info.conversationId || "not detected"}`, "muted"); if (connecting) { appendPopupLine(panel, "Connecting the exporter to this chat…", "muted"); setExportEnabled(false); return; } if (!info.active || !info.conversationId) { appendPopupLine(panel, "No saved chat selected yet. If this is a brand-new chat, send a message, and wait for it to appear in chat history.", "muted"); appendPopupLine(panel, "Or open an existing chat from history.", "muted"); setExportEnabled(false); return; } setExportEnabled(true); }
+function renderAccountGate(info, panel) {
+  setExportVisible(false);
+  setExportEnabled(false);
+  if (info.accountType === "personal") {
+    appendPopupLine(panel, "This chat is signed in with a personal Microsoft Account.", "bad");
+    appendPopupLine(panel, "Export requires Microsoft 365 Copilot Chat with a work or school account. Switch account in Copilot, then reload this tab.", "muted");
+  } else {
+    appendPopupLine(panel, "The exporter could not confirm a Microsoft 365 Copilot sign-in for this chat.", "bad");
+    appendPopupLine(panel, "Sign in with a work or school account, then reload this tab.", "muted");
+  }
+  setRecoveryActions(true, { showReload: true });
+}
+function renderPageInfo(info) {
+  const panel = document.getElementById("page-info");
+  if (!panel) {
+    return;
+  }
+  panel.textContent = "";
+  setRecoveryActions(false);
+  setExportVisible(true);
+  if (!info?.ok) {
+    renderUnsupportedOrDisconnectedInfo(info, panel);
+    return;
+  }
+  const connecting = !info.active && Boolean(info.conversationId) && info.bridgeReady === false;
+  const accountBlocked = info.active && Boolean(info.conversationId) && info.exportBlocked === true;
+  const state = info.active ? (accountBlocked ? "Sign-in required" : "Ready") : connecting ? "Connecting" : "Open Microsoft 365 Copilot Chat";
+  const stateLine = appendPopupLine(panel, state, accountStateClass(info, connecting));
+  const strong = document.createElement("strong");
+  strong.className = stateLine.className;
+  strong.textContent = state;
+  stateLine.textContent = "";
+  stateLine.appendChild(strong);
+  const title = info.chatName || info.title || "not detected";
+  appendPopupLine(panel, `Chat: ${title}`, "muted");
+  appendPopupLine(panel, `ConversationId: ${info.conversationId || "not detected"}`, "muted");
+  if (accountBlocked) {
+    renderAccountGate(info, panel);
+    return;
+  }
+  if (connecting) {
+    appendPopupLine(panel, "Connecting the exporter to this chat…", "muted");
+    setExportEnabled(false);
+    return;
+  }
+  if (!info.active || !info.conversationId) {
+    appendPopupLine(panel, "No saved chat selected yet. If this is a brand-new chat, send a message, and wait for it to appear in chat history.", "muted");
+    appendPopupLine(panel, "Or open an existing chat from history.", "muted");
+    setExportEnabled(false);
+    return;
+  }
+  setExportEnabled(true);
+}
+function accountStateClass(info, connecting) {
+  if (info.active) {
+    return info.exportBlocked === true ? "bad" : "ok";
+  }
+  return connecting ? "muted" : "bad";
+}
 async function activeTab() { const tabs = await chrome.tabs.query({ active: true, currentWindow: true }); lastActiveTabInfo = tabs[0] || null; return lastActiveTabInfo; }
 async function sendToActiveTab(message) { const tab = await activeTab(); if (!tab?.id) { return { ok: false, error: "No active tab", errorCode: "no-active-tab" }; } try { return await chrome.tabs.sendMessage(tab.id, message); } catch (error) { const errorText = error?.message || String(error); const missingReceiver = isMissingReceiverError(errorText); const tabUrl = tab.url || ""; return { ok: false, error: missingReceiver ? "The exporter is not connected to this tab yet." : errorText, rawError: errorText, errorCode: missingReceiver ? "content-script-unavailable" : "message-failed", tabUrl, supportedUrl: isSupportedM365CopilotUrl(tabUrl), personalCopilotUrl: isPersonalCopilotUrl(tabUrl), specificChatUrl: hasSpecificChatInUrl(tabUrl) }; } }
 function stopReloadAutoRefresh() { if (reloadAutoRefreshTimer) { clearInterval(reloadAutoRefreshTimer); reloadAutoRefreshTimer = null; } reloadAutoRefreshInFlight = false; }
@@ -148,7 +206,7 @@ function startReloadAutoRefresh(statusMessage = "Waiting for the exporter connec
     attempt += 1;
     try {
       const info = await refreshPageInfo(true, false);
-      if (info?.ok && info.active && info.conversationId) {
+      if (info?.ok && info.active && info.conversationId && info.exportBlocked !== true) {
         stopReloadAutoRefresh();
         setText("result", "Connected. The exporter is ready for this chat.");
         return;
@@ -175,7 +233,7 @@ function showDiagnostic(payload) { lastDiagnostic = { capturedAt: new Date().toI
 async function refreshPageInfo(render = true, enrich = true) {
   const info = await sendToActiveTab({ type: "M365CE_GET_PAGE_INFO" });
   if (render) { renderPageInfo(info); }
-  if (enrich && info?.ok && info.active && info.conversationId) {
+  if (enrich && info?.ok && info.active && info.conversationId && info.exportBlocked !== true) {
     const summary = await sendToActiveTab({ type: "M365CE_TEST_SUBSTRATE" });
     if (summary?.ok) {
       info.chatName = summary.chatName || summary.title || info.chatName;
@@ -208,7 +266,7 @@ async function exportCurrentConversation() {
     button.textContent = oldText;
   }
 }
-async function downloadDiagnosticBundle() { const exportedAt = new Date().toISOString(); const timestamp = isoTimestampForFilename(new Date(exportedAt)); const bundle = { ok: true, exportedAt, extensionVersion: extensionVersion(), exporterRuntime: "browser-extension", popupOptions: exportOptionsFromUi() }; setText("result", "Preparing diagnostic bundle…"); bundle.pageInfo = await refreshPageInfo(true, false); bundle.substrateTest = await sendToActiveTab({ type: "M365CE_TEST_SUBSTRATE" }); bundle.observedCapture = await sendToActiveTab({ type: "M365CE_GET_LAST_CAPTURED" }); lastDiagnostic = { capturedAt: exportedAt, result: bundle }; const baseName = sanitizeFilenamePart(bundle.substrateTest?.chatName || bundle.substrateTest?.conversationId || bundle.pageInfo?.conversationId || "m365-copilot-extension-diagnostic"); const filename = `${baseName}_${timestamp}.diagnostic.json.md`; const download = downloadTextFromPopup(filename, diagnosticJsonMarkdown(lastDiagnostic, exportedAt), "text/markdown;charset=utf-8"); setText("result", JSON.stringify({ ok: true, download, bundle }, null, 2)); }
+async function downloadDiagnosticBundle() { const exportedAt = new Date().toISOString(); const timestamp = isoTimestampForFilename(new Date(exportedAt)); const bundle = { ok: true, exportedAt, extensionVersion: extensionVersion(), exporterRuntime: "browser-extension", popupOptions: exportOptionsFromUi() }; setText("result", "Preparing diagnostic bundle…"); bundle.pageInfo = await refreshPageInfo(true, false); bundle.accountStatus = { exportBlocked: bundle.pageInfo?.exportBlocked === true, accountType: bundle.pageInfo?.accountType || "unknown", reason: bundle.pageInfo?.accountReason || null }; bundle.substrateTest = await sendToActiveTab({ type: "M365CE_TEST_SUBSTRATE" }); bundle.observedCapture = await sendToActiveTab({ type: "M365CE_GET_LAST_CAPTURED" }); bundle.observedEndpoints = await sendToActiveTab({ type: "M365CE_GET_OBSERVED_ENDPOINTS" }); lastDiagnostic = { capturedAt: exportedAt, result: bundle }; const baseName = sanitizeFilenamePart(bundle.substrateTest?.chatName || bundle.substrateTest?.conversationId || bundle.pageInfo?.conversationId || "m365-copilot-extension-diagnostic"); const filename = `${baseName}_${timestamp}.diagnostic.json.md`; const download = downloadTextFromPopup(filename, diagnosticJsonMarkdown(lastDiagnostic, exportedAt), "text/markdown;charset=utf-8"); setText("result", JSON.stringify({ ok: true, download, bundle }, null, 2)); }
 async function initializePopup() { const info = await refreshPageInfo(true); if (info?.ok && !info.active && info.conversationId && info.bridgeReady === false) { startReloadAutoRefresh(); } }
 document.getElementById("refresh-page").addEventListener("click", () => { stopReloadAutoRefresh(); refreshPageInfo(true); });
 document.getElementById("reload-tab").addEventListener("click", reloadActiveTab);

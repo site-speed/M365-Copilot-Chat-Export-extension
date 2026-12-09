@@ -1,4 +1,4 @@
-# M365 Copilot Chat Conversation Exporter (Extension) v1.0.43
+# M365 Copilot Chat Conversation Exporter (Extension) v1.0.47
 
 Supports the redirected Microsoft 365 Copilot Chat web address, `copilot.cloud.microsoft`.
 
@@ -15,6 +15,9 @@ Exports Microsoft 365 Copilot Chat conversations to:
 - Keeps support for `m365.cloud.microsoft`, `microsoft365.com`, and `www.microsoft365.com` so tenants that have not been redirected still work.
 - Treats only URLs that carry a real conversation identifier as an exportable chat, so unrelated query parameters no longer make a non-chat page look exportable.
 - Detects the conversation download call when it is served from the app's own `*.cloud.microsoft` host.
+- Checks whether the signed-in account can read Microsoft 365 Copilot before enabling Export. A personal Microsoft account shows a work or school account requirement and keeps Export disabled instead of failing partway through.
+- An unreadable or incomplete sign-in state never disables Export, so a temporary cache read problem cannot block a valid work or school session.
+- Error messages no longer include internal token audience values.
 - Personal Copilot (`copilot.microsoft.com`) remains outside this tool's scope.
 
 ## Load locally

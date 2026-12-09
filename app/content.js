@@ -114,8 +114,43 @@ function isSpecificChatPage() {
   return isRelevantChatPage() && Boolean(inferConversationIdFromUrl());
 }
 
+// Unknown account state must never hide or disable export, otherwise a transient
+// token-cache read failure would regress working work/school sessions. Only a
+// definitive "tokens exist but none can read Copilot" result blocks the UI.
+let accountStatus = { ok: false, blockExport: false, accountType: "unknown" };
+let accountStatusCheckedAt = 0;
+let accountStatusInFlight = null;
+const ACCOUNT_STATUS_TTL_MS = 15000;
+
+function refreshAccountStatus() {
+  if (!pageBridgeReady) {
+    accountStatus = { ok: false, blockExport: false, accountType: "unknown" };
+    return Promise.resolve(accountStatus);
+  }
+  if (accountStatusInFlight) {
+    return accountStatusInFlight;
+  }
+  if (Date.now() - accountStatusCheckedAt < ACCOUNT_STATUS_TTL_MS) {
+    return Promise.resolve(accountStatus);
+  }
+  accountStatusInFlight = bridgeRequest("M365CE_BRIDGE_ACCOUNT_STATUS", {}, BRIDGE_CACHED_TIMEOUT_MS)
+    .then((result) => {
+      accountStatus = result?.ok ? result : { ok: false, blockExport: false, accountType: "unknown" };
+      accountStatusCheckedAt = Date.now();
+      return accountStatus;
+    })
+    .finally(() => {
+      accountStatusInFlight = null;
+    });
+  return accountStatusInFlight;
+}
+
+function isExportReadyPage() {
+  return isSpecificChatPage() && pageBridgeReady && accountStatus.blockExport !== true;
+}
+
 function sendActiveState() {
-  chrome.runtime.sendMessage({ type: "M365CE_EXTENSION_ACTIVE_STATE", active: isSpecificChatPage() && pageBridgeReady }).catch(() => {});
+  chrome.runtime.sendMessage({ type: "M365CE_EXTENSION_ACTIVE_STATE", active: isExportReadyPage() }).catch(() => {});
 }
 
 function waitForPageBridge(timeoutMs = BRIDGE_READY_TIMEOUT_MS) {
@@ -165,7 +200,7 @@ window.addEventListener("message", (event) => {
     for (const waiter of [...bridgeReadyWaiters]) {
       waiter();
     }
-    sendActiveState();
+    refreshAccountStatus().then(sendActiveState);
     return;
   }
   if (!data.requestId) {
@@ -182,8 +217,10 @@ window.addEventListener("message", (event) => {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type === "M365CE_GET_PAGE_INFO") {
-    sendResponse({ ok: true, active: isRelevantChatPage() && pageBridgeReady, bridgeReady: pageBridgeReady, href: location.href, conversationId: inferConversationIdFromUrl(), refreshedAt: new Date().toISOString() });
-    return false;
+    refreshAccountStatus().then(() => {
+      sendResponse({ ok: true, active: isRelevantChatPage() && pageBridgeReady, exportBlocked: accountStatus.blockExport === true, accountType: accountStatus.accountType, accountReason: accountStatus.reason || null, bridgeReady: pageBridgeReady, href: location.href, conversationId: inferConversationIdFromUrl(), refreshedAt: new Date().toISOString() });
+    });
+    return true;
   }
   if (message?.type === "M365CE_TEST_SUBSTRATE") {
     bridgeRequest("M365CE_BRIDGE_TEST_SUBSTRATE", { conversationId: inferConversationIdFromUrl(), href: location.href }, BRIDGE_FETCH_TIMEOUT_MS).then(sendResponse);
@@ -191,6 +228,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message?.type === "M365CE_GET_LAST_CAPTURED") {
     bridgeRequest("M365CE_BRIDGE_GET_LAST_CAPTURED", {}, BRIDGE_CACHED_TIMEOUT_MS).then(sendResponse);
+    return true;
+  }
+  if (message?.type === "M365CE_GET_OBSERVED_ENDPOINTS") {
+    bridgeRequest("M365CE_BRIDGE_GET_OBSERVED_ENDPOINTS", {}, BRIDGE_CACHED_TIMEOUT_MS).then(sendResponse);
     return true;
   }
   if (message?.type === "M365CE_GET_RAW_JSON_MARKDOWN") {
@@ -206,4 +247,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 injectBridge();
 sendActiveState();
-setInterval(sendActiveState, 2000);
+setInterval(() => {
+  refreshAccountStatus().then(sendActiveState);
+}, 2000);

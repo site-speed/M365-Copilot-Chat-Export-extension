@@ -4,7 +4,14 @@
   const BRIDGE_SOURCE = "m365ce-extension-bridge";
   const CONTENT_SOURCE = "m365ce-extension-content";
   const SUBSTRATE_BASE = "https://substrate.office.com/m365Copilot";
-  const EXTENSION_VERSION = "1.0.43";
+  const SUBSTRATE_AUDIENCE = "https://substrate.office.com/sydney";
+  // Well-known Microsoft Accounts (consumer) tenant. Used only to classify the
+  // current sign-in; no account identifier is returned to the popup.
+  const MSA_CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+  const OBSERVED_ENDPOINT_PATTERN = /(?:conversation|chats?|copilot|substrate|prompt)/i;
+  const MAX_OBSERVED_ENDPOINTS = 25;
+  const observedEndpoints = [];
+  const EXTENSION_VERSION = "1.0.47";
   let lastCapturedConversation = null;
   let lastCapturedRawConversation = null;
   let fetchHookInstalled = false;
@@ -170,10 +177,9 @@
     } catch { return null; }
   }
 
-  async function getAccessToken(msalIds) {
+  async function collectDecryptedTokens(clientIdHint) {
     const cookie = await getEncryptionCookie();
-    const clientId = msalIds?.clientId || "c0ab8ce9-e9a0-42e7-b064-33d422df41f1";
-    const targetAud = "https://substrate.office.com/sydney";
+    const clientId = clientIdHint || getMsalIds()?.clientId || "c0ab8ce9-e9a0-42e7-b064-33d422df41f1";
     const candidates = [];
     function collectCandidates(storage, label) {
       for (let i = 0; i < storage.length; i += 1) {
@@ -184,7 +190,7 @@
     }
     collectCandidates(localStorage, "localStorage");
     collectCandidates(sessionStorage, "sessionStorage");
-    const audiences = [];
+    const tokens = [];
     for (const entry of candidates) {
       let payload;
       try { payload = JSON.parse(entry.raw); } catch { continue; }
@@ -196,11 +202,35 @@
       if (!parsed?.secret) { continue; }
       const jwt = decodeJwtPayload(parsed.secret);
       if (!jwt?.aud) { continue; }
-      audiences.push({ storage: entry.storage, aud: jwt.aud });
-      if (jwt.aud === targetAud) { return { token: parsed.secret, tokenPayload: jwt, cacheItem: parsed, candidateAudiences: audiences }; }
+      tokens.push({ secret: parsed.secret, jwt, cacheItem: parsed, cacheKey: entry.key, cacheStorage: entry.storage });
     }
-    const audSummary = audiences.map((x) => x.aud).filter(Boolean).join(", ");
-    throw new Error(audSummary ? `No Substrate token found. Candidate audiences: ${audSummary}` : "No decryptable MSAL access token found in browser storage");
+    return { tokens, clientId, cookie };
+  }
+
+  async function getAccessToken(msalIds) {
+    const { tokens } = await collectDecryptedTokens(msalIds?.clientId);
+    const audiences = tokens.map((token) => ({ storage: token.cacheStorage, aud: token.jwt.aud }));
+    const match = tokens.find((token) => token.jwt.aud === SUBSTRATE_AUDIENCE);
+    if (match) {
+      return { token: match.secret, tokenPayload: match.jwt, cacheItem: match.cacheItem, cacheKey: match.cacheKey, cacheStorage: match.cacheStorage, candidateAudiences: audiences };
+    }
+    throw new Error("No Microsoft 365 Copilot access token found for this sign-in. Sign in with a work or school account, then reload this tab.");
+  }
+
+  // Classifies the current sign-in without exposing audiences, cache keys, or
+  // account identifiers to the popup. Unknown state never blocks: a missing or
+  // unreadable token cache must not disable a working work/school session.
+  function classifyAccountTokens(tokens) {
+    if (!Array.isArray(tokens) || tokens.length === 0) { return { ok: true, blockExport: false, exportReady: null, accountType: "unknown", reason: "no-token-cache-entries" }; }
+    if (tokens.some((token) => token.jwt.aud === SUBSTRATE_AUDIENCE)) { return { ok: true, blockExport: false, exportReady: true, accountType: "work-or-school", reason: "substrate-token-present" }; }
+    const consumerTenant = tokens.some((token) => token.jwt.tid === MSA_CONSUMER_TENANT_ID || token.cacheItem?.realm === MSA_CONSUMER_TENANT_ID);
+    return { ok: true, blockExport: true, exportReady: false, accountType: consumerTenant ? "personal" : "unknown", reason: consumerTenant ? "personal-account" : "no-substrate-token" };
+  }
+
+  async function handleAccountStatus() {
+    let tokens;
+    try { ({ tokens } = await collectDecryptedTokens()); } catch { return { ok: true, blockExport: false, exportReady: null, accountType: "unknown", reason: "token-cache-unavailable" }; }
+    return classifyAccountTokens(tokens);
   }
 
   async function getTokenAndIds() {
@@ -247,15 +277,52 @@
     }
   }
 
+  function endpointOf(rawUrl) {
+    try {
+      const parsed = new URL(String(rawUrl || ""), location.href);
+      return `${parsed.origin}${parsed.pathname}`;
+    } catch {
+      return "(unparsable endpoint)";
+    }
+  }
+
+  // Diagnostic-only ring buffer. Records endpoint shapes, never bodies or
+  // headers, so a personal-account session can show which service actually
+  // loads the conversation. Bounded and deduplicated.
+  function recordObservedEndpoint(via, method, rawUrl, status, json) {
+    if (!OBSERVED_ENDPOINT_PATTERN.test(String(rawUrl || ""))) { return; }
+    const endpoint = endpointOf(rawUrl);
+    const hasConversationId = Boolean(json && typeof json === "object" && typeof json.conversationId === "string");
+    const keys = json && typeof json === "object" && !Array.isArray(json) ? Object.keys(json).slice(0, 8) : null;
+    const entry = { via, method, endpoint, status: status ?? null, hasConversationId, keys };
+    if (observedEndpoints.some((item) => item.via === entry.via && item.method === entry.method && item.endpoint === entry.endpoint && item.status === entry.status)) { return; }
+    observedEndpoints.push(entry);
+    if (observedEndpoints.length > MAX_OBSERVED_ENDPOINTS) { observedEndpoints.shift(); }
+  }
+
+  function responseBodyIsInspectable(response) {
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType && !/json/i.test(contentType)) { return false; }
+    const lengthHeader = response.headers.get("content-length");
+    if (lengthHeader) {
+      const length = Number(lengthHeader);
+      if (Number.isFinite(length) && length > 4000000) { return false; }
+    }
+    return true;
+  }
+
   function installFetchHook() {
     if (fetchHookInstalled) { return; }
     fetchHookInstalled = true;
     const originalFetch = window.fetch;
     window.fetch = async function (...args) {
       const url = typeof args[0] === "string" ? args[0] : args[0]?.url || "";
+      const method = String(args[1]?.method || args[0]?.method || "GET").toUpperCase();
       const response = await originalFetch.apply(this, args);
       if (isSubstrateGetConversationUrl(url)) {
-        response.clone().json().then((json) => { lastCapturedRawConversation = json; lastCapturedConversation = summarizeConversation(json, "observed-fetch"); }).catch(() => {});
+        response.clone().json().then((json) => { lastCapturedRawConversation = json; lastCapturedConversation = summarizeConversation(json, "observed-fetch"); recordObservedEndpoint("fetch", method, url, response.status, json); }).catch(() => { recordObservedEndpoint("fetch", method, url, response.status, null); });
+      } else if (OBSERVED_ENDPOINT_PATTERN.test(String(url || "")) && responseBodyIsInspectable(response)) {
+        response.clone().json().then((json) => { recordObservedEndpoint("fetch", method, url, response.status, json); }).catch(() => { recordObservedEndpoint("fetch", method, url, response.status, null); });
       }
       return response;
     };
@@ -266,7 +333,7 @@
     xhrHookInstalled = true;
     const originalOpen = XMLHttpRequest.prototype.open;
     const originalSend = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (method, url, ...rest) { this.__m365ceUrl = url; return originalOpen.call(this, method, url, ...rest); };
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) { this.__m365ceUrl = url; this.__m365ceMethod = String(method || "GET").toUpperCase(); return originalOpen.call(this, method, url, ...rest); };
     XMLHttpRequest.prototype.send = function (...args) {
       this.addEventListener("load", function () {
         try {
@@ -275,6 +342,11 @@
             const json = JSON.parse(this.responseText);
             lastCapturedRawConversation = json;
             lastCapturedConversation = summarizeConversation(json, "observed-xhr");
+            recordObservedEndpoint("xhr", this.__m365ceMethod || "GET", url, this.status, json);
+          } else if (OBSERVED_ENDPOINT_PATTERN.test(String(url || ""))) {
+            let json = null;
+            try { json = JSON.parse(this.responseText); } catch { json = null; }
+            recordObservedEndpoint("xhr", this.__m365ceMethod || "GET", url, this.status, json);
           }
         } catch {}
       });
@@ -322,6 +394,8 @@
     let payload;
     try {
       if (data.type === "M365CE_BRIDGE_TEST_SUBSTRATE") { payload = await handleTestSubstrate(data.payload || {}); }
+      else if (data.type === "M365CE_BRIDGE_ACCOUNT_STATUS") { payload = await handleAccountStatus(); }
+      else if (data.type === "M365CE_BRIDGE_GET_OBSERVED_ENDPOINTS") { payload = { ok: true, count: observedEndpoints.length, endpoints: observedEndpoints.slice() }; }
       else if (data.type === "M365CE_BRIDGE_GET_RAW_JSON_MARKDOWN") { payload = await handleRawJsonMarkdown(data.payload || {}); }
       else if (data.type === "M365CE_BRIDGE_GET_EXPORT_FILES") { payload = await handleExportFiles(data.payload || {}); }
       else if (data.type === "M365CE_BRIDGE_GET_LAST_CAPTURED") { payload = lastCapturedConversation || { ok: false, error: "No GetConversation response observed yet" }; }
